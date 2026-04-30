@@ -135,6 +135,58 @@ def test_kicad_complex_footprint():
     print("  PASS\n")
 
 
+def test_circular_pad_emits_Circle_class():
+    """Regression: circular pads must emit `Circle(radius=R)` and import `Circle`,
+    not the non-existent lowercase helper `circle(R)`. Footprints with mounting
+    holes or through-hole pin headers were producing uncompilable code.
+    """
+    print("--- Test: circular pads emit jitx.shapes.primitive.Circle ---")
+    fp_content = """(footprint "ConnectorWithMountingHole"
+        (pad "1" smd circle (at -1.0 0.0) (size 0.6 0.6) (layers "F.Cu" "F.Paste" "F.Mask"))
+        (pad "2" smd circle (at 1.0 0.0) (size 0.6 0.6) (layers "F.Cu" "F.Paste" "F.Mask"))
+        (pad "" np_thru_hole circle (at 0.0 2.0) (size 1.0 1.0) (drill 1.0) (layers "*.Cu"))
+    )"""
+
+    result = run(
+        ["parts2jitx-kicad", "--stdin", "--class-name", "TestConn"],
+        input=fp_content,
+    )
+    assert result.returncode == 0, f"Failed: {result.stderr}"
+    code = result.stdout
+
+    # Emitted shape calls must use the Class form Circle(radius=...)
+    assert "Circle(radius=" in code, "Generated code must call Circle(radius=...)"
+    # The lowercase `circle(` helper does not exist in jitx.shapes — must not appear
+    # in generated code (KiCad parser internals are fine; this checks the output).
+    for line in code.splitlines():
+        # Strip imports and comments to avoid false positives on docstrings.
+        stripped = line.strip()
+        if stripped.startswith("#") or stripped.startswith('"""') or "import" in stripped:
+            continue
+        assert "circle(" not in stripped, (
+            f"Generated code must not call lowercase `circle(...)` "
+            f"(this helper does not exist in jitx.shapes). Found: {stripped!r}"
+        )
+
+    # Import line must reference `Circle` (class), not `circle` (helper).
+    assert "from jitx.shapes.primitive import" in code
+    import_lines = [l for l in code.splitlines() if "from jitx.shapes.primitive import" in l]
+    assert any("Circle" in l for l in import_lines), (
+        f"Expected `Circle` in jitx.shapes.primitive import, got: {import_lines}"
+    )
+    for l in import_lines:
+        # Match a bare `circle` token (not Circle, not CircleSomething). Require a word boundary.
+        import re
+        bad = re.search(r"\bcircle\b", l)
+        assert not bad, f"Generated import imports lowercase `circle` (does not exist): {l}"
+
+    # The generated file should be syntactically valid Python.
+    import ast
+    ast.parse(code)
+
+    print("  PASS\n")
+
+
 def test_python_import():
     """Verify the package imports correctly."""
     print("--- Test: Python import ---")
@@ -237,6 +289,7 @@ if __name__ == "__main__":
         test_kicad_dump_pads,
         test_kicad_file_roundtrip,
         test_kicad_complex_footprint,
+        test_circular_pad_emits_Circle_class,
     ]
 
     network_tests = [

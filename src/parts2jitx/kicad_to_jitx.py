@@ -657,7 +657,7 @@ def _mask_shape_str(pad: PadInfo, margin: float) -> str:
     mh = h + 2 * margin
     if eshape == "circle":
         d = max(mw, mh)
-        return f"circle({fmt_float(d / 2)})"
+        return f"Circle(radius={fmt_float(d / 2)})"
     elif eshape == "capsule":
         return f"capsule({fmt_float(mw)}, {fmt_float(mh)})"
     else:
@@ -728,14 +728,14 @@ def generate_pad_class(
             return (
                 f"class {class_name}(Pad):\n"
                 f"    \"\"\"Non-plated through-hole ({fmt_float(d)} mm).\"\"\"\n"
-                f"    shape = circle({fmt_float(d / 2)})\n"
-                f"    cutout = Cutout(circle({fmt_float(d / 2)}))\n"
+                f"    shape = Circle(radius={fmt_float(d / 2)})\n"
+                f"    cutout = Cutout(Circle(radius={fmt_float(d / 2)}))\n"
                 + mask
             )
         return (
             f"class {class_name}(Pad):\n"
-            f"    shape = circle({fmt_float(w / 2)})\n"
-            f"    cutout = Cutout(circle({fmt_float(w / 2)}))\n"
+            f"    shape = Circle(radius={fmt_float(w / 2)})\n"
+            f"    cutout = Cutout(Circle(radius={fmt_float(w / 2)}))\n"
             + mask
         )
 
@@ -747,10 +747,10 @@ def generate_pad_class(
         if drill.oval and drill.width:
             cutout_shape = f"capsule({fmt_float(drill.diameter)}, {fmt_float(drill.width)})"
         else:
-            cutout_shape = f"circle({fmt_float(drill.diameter / 2)})"
+            cutout_shape = f"Circle(radius={fmt_float(drill.diameter / 2)})"
 
         if eshape == "circle":
-            copper_shape = f"circle({fmt_float(w / 2)})"
+            copper_shape = f"Circle(radius={fmt_float(w / 2)})"
         elif eshape == "capsule":
             copper_shape = f"capsule({fmt_float(w)}, {fmt_float(h)})"
         else:
@@ -767,7 +767,7 @@ def generate_pad_class(
     # SMD or connect pad
     if eshape == "circle":
         diameter = max(w, h)
-        shape_str = f"circle({fmt_float(diameter / 2)})"
+        shape_str = f"Circle(radius={fmt_float(diameter / 2)})"
     elif eshape == "capsule":
         shape_str = f"capsule({fmt_float(w)}, {fmt_float(h)})"
     else:
@@ -946,18 +946,18 @@ def generate_jitx_code(
         if es == "rectangle":
             shape_funcs.add("rectangle")
         elif es == "circle":
-            shape_funcs.add("circle")
+            shape_funcs.add("Circle")
         elif es == "capsule":
             shape_funcs.add("capsule")
     # Check for cutouts (through-hole)
     has_thru = any(p.pad_type in ("thru_hole", "np_thru_hole") for p in pads)
     if has_thru:
-        shape_funcs.add("circle")  # cutouts often circular
+        shape_funcs.add("Circle")  # cutouts often circular
     if has_courtyard:
         shape_funcs.add("rectangle")
 
     composites_imports = sorted(shape_funcs & {"rectangle", "capsule"})
-    primitive_imports = sorted(shape_funcs & {"circle"})
+    primitive_imports = sorted(shape_funcs & {"Circle"})
 
     # Primitive shapes needed for silkscreen / soldermask geometry
     prim_types = set()
