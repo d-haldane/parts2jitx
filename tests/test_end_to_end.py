@@ -385,7 +385,7 @@ def test_python_import():
     from parts2jitx.lcsc_lookup import lcsc_stock, get_footprint, get_pinout, lcsc_search
     from parts2jitx.kicad_to_jitx import parse_kicad_mod, extract_pads, rename_pads_from_pinout
 
-    assert __version__ == "0.1.0"
+    assert __version__ == "0.2.0"
     assert callable(lcsc_stock)
     assert callable(get_footprint)
     assert callable(get_pinout)
