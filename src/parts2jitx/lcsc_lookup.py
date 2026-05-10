@@ -62,8 +62,11 @@ def lcsc_stock(lcsc_id: str) -> dict | None:
         )
         resp.raise_for_status()
         data = resp.json()
-    except Exception as e:
-        print(f"LCSC API error: {e}", file=sys.stderr)
+    except (requests.RequestException, ValueError) as e:
+        # Narrow: connection/timeout/HTTP-status (RequestException) or malformed
+        # JSON (ValueError covers requests.exceptions.JSONDecodeError on
+        # older/newer requests versions). Anything else surfaces as a bug.
+        print(f"LCSC API error ({type(e).__name__}): {e}", file=sys.stderr)
         return None
 
     result = data.get("result")
@@ -137,20 +140,22 @@ def get_footprint(lcsc_id: str, output_path: str | None = None) -> str | None:
             )
             return outpath.read_text()
         else:
-            # Export to temp file and read back
             import tempfile
-            with tempfile.NamedTemporaryFile(suffix=".kicad_mod", delete=False, mode="w") as tmp:
-                tmp_path = tmp.name
-            exporter.export(
-                footprint_full_path=tmp_path,
-                model_3d_path="/tmp/3d",
-            )
-            content = Path(tmp_path).read_text()
-            Path(tmp_path).unlink(missing_ok=True)
-            return content
+            with tempfile.TemporaryDirectory(prefix="parts2jitx-fp-") as tmpdir:
+                tmp_path = str(Path(tmpdir) / "footprint.kicad_mod")
+                exporter.export(
+                    footprint_full_path=tmp_path,
+                    model_3d_path=str(Path(tmpdir) / "3d"),
+                )
+                return Path(tmp_path).read_text()
 
-    except Exception as e:
-        print(f"Footprint error: {e}", file=sys.stderr)
+    except (OSError, ValueError, KeyError, AttributeError, TypeError) as e:
+        # easyeda2kicad already handles URLError/JSONDecodeError internally and
+        # returns falsy cad_data; what reaches us is file IO failures (OSError),
+        # parsing failures (ValueError), or schema drift in the EasyEDA payload
+        # (Key/Attribute/TypeError). Unknown exception classes propagate so
+        # bugs aren't silently swallowed.
+        print(f"Footprint error ({type(e).__name__}): {e}", file=sys.stderr)
         return None
 
 
@@ -177,15 +182,64 @@ def get_pinout(lcsc_id: str) -> list[dict] | None:
 
         pins = []
         for pin in symbol.pins:
+            raw_type = getattr(pin.settings, "type", "unspecified")
+            # EasyedaPinType is an enum; .name keeps the field name (e.g. "_input")
+            # which json.dump can serialize. Fall back to str() for plain strings.
+            type_name = getattr(raw_type, "name", None) or str(raw_type)
+            # Coerce everything to plain str — downstream code (CLI format spec
+            # `:>6s`, JSON dump, rename matching) all assume strings.
             pins.append({
-                "name": pin.name.text,
-                "number": pin.settings.spice_pin_number,
-                "type": pin.settings.type if hasattr(pin.settings, "type") else "unspecified",
+                "name": str(pin.name.text),
+                "number": str(pin.settings.spice_pin_number),
+                "type": str(type_name),
             })
         return pins
 
-    except Exception as e:
-        print(f"Pinout error: {e}", file=sys.stderr)
+    except (OSError, ValueError, KeyError, AttributeError, TypeError) as e:
+        # See get_footprint() for rationale on the narrowed exception set.
+        print(f"Pinout error ({type(e).__name__}): {e}", file=sys.stderr)
+        return None
+
+
+def lcsc_search(
+    keyword: str,
+    page: int = 1,
+    page_size: int = 10,
+    part_type: str | None = None,
+) -> dict | None:
+    """Search the JLCPCB parts library by keyword / MPN.
+
+    Wraps `easyeda2kicad.easyeda_api.EasyedaApi.search_jlcpcb_components`.
+
+    Args:
+        keyword: MPN, manufacturer, or other text to search for.
+        page: 1-based page index.
+        page_size: results per page (JLCPCB caps the effective max).
+        part_type: "base" for Basic parts, "expand" for Extended, None for all.
+
+    Returns:
+        Dict with keys `total` (int) and `results` (list of part dicts), or None
+        if the dependency is missing.
+    """
+    try:
+        from easyeda2kicad.easyeda.easyeda_api import EasyedaApi
+    except ImportError:
+        print("Error: 'easyeda2kicad' package required. Run: pip install easyeda2kicad", file=sys.stderr)
+        return None
+
+    try:
+        api = EasyedaApi()
+        return api.search_jlcpcb_components(
+            keyword=keyword,
+            page=page,
+            page_size=page_size,
+            part_type=part_type,
+        )
+    except (OSError, ValueError, KeyError, AttributeError, TypeError) as e:
+        # easyeda2kicad's search_jlcpcb_components already normalizes URL/JSON
+        # failures to an empty result set; what can still escape is dependency
+        # API drift (Key/Attribute/TypeError) or local IO.
+        print(f"Search error ({type(e).__name__}): {e}", file=sys.stderr)
         return None
 
 
@@ -197,13 +251,83 @@ def main():
     parser = argparse.ArgumentParser(
         description="Look up LCSC/JLCPCB parts: stock, pricing, and KiCad footprint.",
     )
-    parser.add_argument("lcsc_id", help="LCSC part code (e.g., C165948, C8734)")
+    parser.add_argument(
+        "lcsc_id",
+        nargs="?",
+        help="LCSC part code (e.g., C165948, C8734). Omit when using --search.",
+    )
     parser.add_argument("--footprint", action="store_true", help="Download KiCad footprint")
     parser.add_argument("--pinout", action="store_true", help="Get pin names and numbers")
     parser.add_argument("--all", action="store_true", help="Stock + footprint + pinout")
     parser.add_argument("-o", "--output", help="Output path for .kicad_mod file")
     parser.add_argument("--json", action="store_true", help="Output as JSON")
+    parser.add_argument(
+        "--search",
+        metavar="KEYWORD",
+        help="Search JLCPCB by keyword / MPN. Returns LCSC IDs, stock, type.",
+    )
+    parser.add_argument("--page", type=int, default=1, help="Search page (default: 1)")
+    parser.add_argument(
+        "--page-size",
+        type=int,
+        default=10,
+        help="Search results per page (default: 10)",
+    )
+    parser.add_argument(
+        "--basic-only",
+        action="store_true",
+        help="Restrict --search to JLCPCB Basic parts.",
+    )
     args = parser.parse_args()
+
+    # Search mode: no LCSC ID required.
+    if args.search is not None:
+        keyword = args.search.strip()
+        if not keyword:
+            parser.error("--search keyword cannot be empty.")
+        if args.lcsc_id:
+            parser.error("--search is mutually exclusive with a positional LCSC ID.")
+        if args.page < 1:
+            parser.error("--page must be >= 1.")
+        if args.page_size < 1:
+            parser.error("--page-size must be >= 1.")
+        part_type = "base" if args.basic_only else None
+        data = lcsc_search(
+            keyword=keyword,
+            page=args.page,
+            page_size=args.page_size,
+            part_type=part_type,
+        )
+        if data is None:
+            sys.exit(1)
+        results = data.get("results", [])
+        total = data.get("total", 0)
+        # Empty results are a failure in either output mode — easyeda2kicad
+        # normalizes API/network errors to an empty list, so silent exit-0 here
+        # masks transport failures.
+        empty = not results
+        if args.json:
+            json.dump(data, sys.stdout, indent=2)
+            print()
+        else:
+            if empty:
+                print(f"No results for {keyword!r}.", file=sys.stderr)
+            else:
+                print(f"{total} total matches; showing page {args.page} ({len(results)}):\n")
+                for r in results:
+                    price = r.get("price")
+                    price_str = f"${price:.4f}" if isinstance(price, (int, float)) else "—"
+                    print(
+                        f"  {r.get('lcsc', ''):<10} {r.get('model', ''):<24} "
+                        f"{r.get('brand', ''):<20} stock={r.get('stock', 0):<8} "
+                        f"{r.get('type', '')} {price_str}"
+                    )
+        if empty:
+            sys.exit(1)
+        return
+
+    if not args.lcsc_id:
+        parser.error("LCSC ID is required unless --search is used.")
 
     lcsc_id = args.lcsc_id.upper()
     if not lcsc_id.startswith("C"):
@@ -213,6 +337,7 @@ def main():
     do_pinout = args.pinout or args.all
 
     result = {}
+    had_failure = False
 
     # Stock/pricing (always)
     t0 = time.time()
@@ -236,6 +361,7 @@ def main():
             print(f"{'Lookup:':<14} {stock_time:.2f}s")
     else:
         print(f"Part {lcsc_id} not found on LCSC", file=sys.stderr)
+        had_failure = True
         if not do_footprint and not do_pinout:
             sys.exit(1)
 
@@ -256,7 +382,8 @@ def main():
                     print(f"\n--- KiCad Footprint ({fp_time:.2f}s) ---")
                     print(fp_content)
         else:
-            print("Failed to download footprint", file=sys.stderr)
+            print(f"Failed to download footprint for {lcsc_id}", file=sys.stderr)
+            had_failure = True
 
     # Pinout
     if do_pinout:
@@ -271,11 +398,15 @@ def main():
                 for pin in pins:
                     print(f"  {pin['number']:>6s}  {pin['name']}")
         else:
-            print("Failed to get pinout", file=sys.stderr)
+            print(f"Failed to get pinout for {lcsc_id}", file=sys.stderr)
+            had_failure = True
 
     if args.json:
         json.dump(result, sys.stdout, indent=2)
         print()
+
+    if had_failure:
+        sys.exit(1)
 
 
 if __name__ == "__main__":

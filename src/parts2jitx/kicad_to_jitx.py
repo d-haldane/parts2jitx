@@ -28,7 +28,7 @@ import math
 import re
 import sys
 import textwrap
-from dataclasses import dataclass, field, asdict
+from dataclasses import dataclass, field
 from io import StringIO
 from pathlib import Path
 from typing import Any
@@ -38,13 +38,23 @@ from typing import Any
 # S-expression tokenizer and parser
 # ---------------------------------------------------------------------------
 
+# Escape map used inside double-quoted S-expression strings. Anything not
+# listed is preserved literally (lenient — KiCad rarely uses non-standard
+# escapes, and silently dropping the backslash would corrupt names).
+_ESCAPES = {'"': '"', "\\": "\\", "n": "\n", "t": "\t", "r": "\r"}
+
+
 def tokenize(text: str) -> list[str]:
     """Tokenize a KiCad S-expression string into a flat list of tokens.
 
     Handles:
-    - Parentheses as separate tokens
-    - Double-quoted strings (with escaped quotes inside)
-    - Unquoted tokens (space/paren delimited)
+    - Parentheses as separate tokens.
+    - Double-quoted strings — escape sequences are *decoded* (`\\"` → `"`,
+      `\\\\` → `\\`, `\\n`/`\\t`/`\\r` → control chars). Unknown escapes are
+      preserved verbatim.
+    - Unquoted tokens (space/paren delimited).
+
+    Raises ValueError on an unterminated quoted string.
     """
     tokens: list[str] = []
     i = 0
@@ -60,16 +70,31 @@ def tokenize(text: str) -> list[str]:
             tokens.append(")")
             i += 1
         elif c == '"':
-            # Quoted string
             j = i + 1
+            buf: list[str] = []
+            closed = False
             while j < n:
-                if text[j] == "\\" and j + 1 < n:
+                ch = text[j]
+                if ch == "\\" and j + 1 < n:
+                    esc = text[j + 1]
+                    decoded = _ESCAPES.get(esc)
+                    if decoded is not None:
+                        buf.append(decoded)
+                    else:
+                        buf.append(ch)
+                        buf.append(esc)
                     j += 2
-                elif text[j] == '"':
+                elif ch == '"':
+                    closed = True
                     break
                 else:
+                    buf.append(ch)
                     j += 1
-            tokens.append(text[i + 1 : j])  # strip quotes
+            if not closed:
+                raise ValueError(
+                    f"Unterminated quoted string starting at offset {i}"
+                )
+            tokens.append("".join(buf))
             i = j + 1
         else:
             # Unquoted token
@@ -81,48 +106,67 @@ def tokenize(text: str) -> list[str]:
     return tokens
 
 
+# Sentinel token markers — strings can't collide because the tokenizer always
+# returns the raw delimiter characters for these positions.
+_TOK_OPEN = "("
+_TOK_CLOSE = ")"
+
+
 def parse_sexpr(tokens: list[str], pos: int = 0) -> tuple[Any, int]:
     """Parse tokens into a nested list structure (iterative, stack-based).
 
-    Returns (parsed_value, next_position).
-    '(' starts a list, ')' ends it, everything else is an atom.
+    Returns (parsed_value, next_position). '(' starts a list, ')' ends it,
+    anything else is an atom. Raises ValueError on unclosed lists.
     """
     if pos >= len(tokens):
         raise ValueError("Unexpected end of tokens")
 
-    if tokens[pos] != "(":
+    if tokens[pos] != _TOK_OPEN:
         return tokens[pos], pos + 1
 
-    # Iterative stack-based parser to avoid recursion limits
     stack: list[list[Any]] = []
     current: list[Any] = []
     pos += 1  # skip opening '('
 
     while pos < len(tokens):
         tok = tokens[pos]
-        if tok == "(":
+        if tok == _TOK_OPEN:
             stack.append(current)
             current = []
             pos += 1
-        elif tok == ")":
+        elif tok == _TOK_CLOSE:
             if stack:
                 parent = stack.pop()
                 parent.append(current)
                 current = parent
+                pos += 1
             else:
                 return current, pos + 1
-            pos += 1
         else:
             current.append(tok)
             pos += 1
 
-    return current, pos
+    # Ran out of tokens before the outermost list closed.
+    raise ValueError(
+        f"Unclosed S-expression: {len(stack) + 1} list(s) still open at end of input"
+    )
 
 
 def parse_kicad_mod(text: str) -> list[Any]:
-    """Parse a complete .kicad_mod file into a nested list."""
+    """Parse a complete .kicad_mod file into a single S-expression.
+
+    Raises ValueError on malformed input (unclosed lists, unterminated
+    quotes) or extra tokens after the top-level form.
+    """
     tokens = tokenize(text)
-    result, _ = parse_sexpr(tokens, 0)
+    if not tokens:
+        raise ValueError("Empty input")
+    result, next_pos = parse_sexpr(tokens, 0)
+    if next_pos != len(tokens):
+        leftover = " ".join(tokens[next_pos:next_pos + 5])
+        raise ValueError(
+            f"Unexpected trailing tokens after top-level form (starting with: {leftover!r})"
+        )
     return result
 
 
@@ -344,6 +388,49 @@ def extract_pads(sexpr: list) -> list[PadInfo]:
     return pads
 
 
+def _normalize_pin_key(s: str) -> str:
+    """Normalize a pad/pin identifier for matching.
+
+    KiCad and EasyEDA can disagree on case (`A1` vs `a1`) and whitespace; pin
+    numbers like `01` vs `1` are also common. Compare on a casefolded, stripped
+    form. Purely numeric keys are normalized through int() to absorb leading
+    zeros — non-numeric keys are not touched beyond strip+casefold.
+    """
+    s = (s or "").strip()
+    if not s:
+        return ""
+    if s.isdigit():
+        return str(int(s))
+    return s.casefold()
+
+
+def rename_pads_from_pinout(pads: list[PadInfo], pinout: list[dict]) -> int:
+    """Rewrite `pad.name` from numeric pad numbers to functional pin names.
+
+    Matches each pad's KiCad name against the pinout's `number` field
+    (case- and whitespace-insensitive, with leading-zero normalization for
+    numeric keys). Pads with no matching pinout entry keep their original name
+    (unnamed NPTH pads, mounting holes, etc. are preserved unchanged).
+
+    Returns the count of pads that were renamed.
+    """
+    by_number: dict[str, str] = {}
+    for entry in pinout:
+        key = _normalize_pin_key(str(entry.get("number", "")))
+        name = str(entry.get("name", "")).strip()
+        if key and name:
+            by_number[key] = name
+
+    renamed = 0
+    for pad in pads:
+        key = _normalize_pin_key(pad.name)
+        new_name = by_number.get(key)
+        if new_name and new_name != pad.name:
+            pad.name = new_name
+            renamed += 1
+    return renamed
+
+
 # ---------------------------------------------------------------------------
 # Layer geometry extraction (silkscreen, courtyard, fab)
 # ---------------------------------------------------------------------------
@@ -519,25 +606,6 @@ def group_pads_by_name(pads: list[PadInfo]) -> list[PadGroup]:
     return [groups[name] for name in order]
 
 
-def classify_pad(pad: PadInfo) -> str:
-    """Classify a pad into a functional category.
-
-    Returns one of: 'signal', 'mounting', 'shield', 'npth'
-    """
-    if pad.pad_type == "np_thru_hole":
-        return "npth"
-    name_upper = pad.name.upper()
-    if name_upper in ("", "MP", "MH", "MNT", "MOUNT") or name_upper.startswith("MP"):
-        if pad.pad_type == "np_thru_hole":
-            return "npth"
-        return "mounting"
-    if name_upper in ("S", "S1", "SH", "SHIELD") or name_upper.startswith("S"):
-        # Check if it's a shield pad (typically large mounting/grounding pads)
-        if pad.drill and pad.width > 0.8:
-            return "shield"
-    return "signal"
-
-
 def sanitize_name(name: str) -> str:
     """Convert a KiCad pad name to a valid Python identifier.
 
@@ -571,19 +639,9 @@ def sanitize_name(name: str) -> str:
 def make_port_name(pad_name: str) -> str:
     """Create a JITX-appropriate port name from a pad name.
 
-    Keeps functional names (VBUS, GND, CC1, etc.) and sanitizes others.
+    Currently just sanitizes — the wrapper exists in case JITX-specific name
+    rules diverge from generic identifier sanitization in future.
     """
-    # Known functional names that should be preserved
-    known = {
-        "VBUS", "GND", "CC1", "CC2", "SBU1", "SBU2",
-        "DP", "DM", "DN", "D+", "D-",
-        "TX1+", "TX1-", "TX2+", "TX2-",
-        "RX1+", "RX1-", "RX2+", "RX2-",
-        "SHIELD", "SHELL", "MH", "MP",
-        "A1", "A2", "A3", "A4", "A5", "A6", "A7", "A8", "A9", "A10", "A11", "A12",
-        "B1", "B2", "B3", "B4", "B5", "B6", "B7", "B8", "B9", "B10", "B11", "B12",
-        "S1", "S2", "S3", "S4",
-    }
     return sanitize_name(pad_name)
 
 
@@ -594,13 +652,14 @@ def make_port_name(pad_name: str) -> str:
 def effective_pad_size(pad: PadInfo) -> tuple[float, float]:
     """Get the effective width and height for a pad.
 
-    For custom pads with tiny size but primitives, use the bounding box.
-    For normal pads, use the size directly.
+    For custom pads, KiCad stores a nominal `size` (often the anchor pad's
+    dimensions) plus a set of primitive shapes whose bbox is the real outer
+    extent. Take the per-axis max so single-axis expansions (long thin
+    fingers, tabs) aren't emitted at the nominal small size.
     """
     if pad.shape == "custom" and pad.custom_bbox:
         bw, bh = pad.custom_bbox
-        if bw > pad.width and bh > pad.height:
-            return (bw, bh)
+        return (max(bw, pad.width), max(bh, pad.height))
     return (pad.width, pad.height)
 
 
@@ -636,6 +695,18 @@ def fmt_float(val: float, precision: int = 4) -> str:
     if "." in s:
         s = s.rstrip("0").rstrip(".")
     return s
+
+
+def py_str(s: str) -> str:
+    """Format an arbitrary string as a Python string literal.
+
+    Uses json.dumps so the result is always double-quoted with embedded quotes,
+    backslashes, and control chars correctly escaped — metadata fields like
+    MPN/manufacturer can contain `"` and would otherwise produce invalid
+    generated code. json's escape set is a strict subset of Python's, so the
+    output is a valid Python string literal.
+    """
+    return json.dumps(s)
 
 
 def needs_rotation(pad: PadInfo) -> bool:
@@ -698,6 +769,24 @@ def _soldermask_attrs(pad: PadInfo) -> str:
     return lines
 
 
+def _drill_cutout_shape(drill: DrillInfo) -> str:
+    """Shape expression for a drill (without translation)."""
+    if drill.oval and drill.width:
+        return f"capsule({fmt_float(drill.diameter)}, {fmt_float(drill.width)})"
+    return f"Circle(radius={fmt_float(drill.diameter / 2)})"
+
+
+def _maybe_translate(shape_expr: str, ox: float, oy: float) -> str:
+    """Wrap a shape expression with `.at(ox, oy)` if the offset is non-zero.
+
+    KiCad drill offsets are in pad-local coordinates with Y+ pointing *down*;
+    JITX uses Y+ up, so callers must pre-negate the Y component.
+    """
+    if abs(ox) < 1e-6 and abs(oy) < 1e-6:
+        return shape_expr
+    return f"{shape_expr}.at({fmt_float(ox)}, {fmt_float(oy)})"
+
+
 def generate_pad_class(
     pad: PadInfo,
     class_name: str,
@@ -715,21 +804,26 @@ def generate_pad_class(
     if pad.pad_type == "np_thru_hole":
         # Non-plated through hole: just a cutout, no copper
         if pad.drill:
+            ox, oy = pad.drill.offset_x, -pad.drill.offset_y  # KiCad Y+ down → JITX Y+ up
             d = pad.drill.diameter
             if pad.drill.oval and pad.drill.width:
                 dw = pad.drill.width
+                base = f"capsule({fmt_float(d)}, {fmt_float(dw)})"
+                cutout_expr = _maybe_translate(base, ox, oy)
                 return (
                     f"class {class_name}(Pad):\n"
                     f"    \"\"\"Non-plated through-hole (oval {fmt_float(d)} x {fmt_float(dw)} mm).\"\"\"\n"
-                    f"    shape = capsule({fmt_float(d)}, {fmt_float(dw)})\n"
-                    f"    cutout = Cutout(capsule({fmt_float(d)}, {fmt_float(dw)}))\n"
+                    f"    shape = {base}\n"
+                    f"    cutout = Cutout({cutout_expr})\n"
                     + mask
                 )
+            base = f"Circle(radius={fmt_float(d / 2)})"
+            cutout_expr = _maybe_translate(base, ox, oy)
             return (
                 f"class {class_name}(Pad):\n"
                 f"    \"\"\"Non-plated through-hole ({fmt_float(d)} mm).\"\"\"\n"
-                f"    shape = Circle(radius={fmt_float(d / 2)})\n"
-                f"    cutout = Cutout(Circle(radius={fmt_float(d / 2)}))\n"
+                f"    shape = {base}\n"
+                f"    cutout = Cutout({cutout_expr})\n"
                 + mask
             )
         return (
@@ -744,10 +838,8 @@ def generate_pad_class(
         if not drill:
             drill = DrillInfo(diameter=min(w, h) * 0.5)
 
-        if drill.oval and drill.width:
-            cutout_shape = f"capsule({fmt_float(drill.diameter)}, {fmt_float(drill.width)})"
-        else:
-            cutout_shape = f"Circle(radius={fmt_float(drill.diameter / 2)})"
+        cutout_shape = _drill_cutout_shape(drill)
+        cutout_expr = _maybe_translate(cutout_shape, drill.offset_x, -drill.offset_y)
 
         if eshape == "circle":
             copper_shape = f"Circle(radius={fmt_float(w / 2)})"
@@ -760,7 +852,7 @@ def generate_pad_class(
             f"class {class_name}(Pad):\n"
             f"    \"\"\"Through-hole pad.\"\"\"\n"
             f"    shape = {copper_shape}\n"
-            f"    cutout = Cutout({cutout_shape})\n"
+            f"    cutout = Cutout({cutout_expr})\n"
             + mask
         )
 
@@ -890,14 +982,17 @@ def generate_jitx_code(
     left_ports = []
     right_ports = []
 
+    # Exact-name set for shield/mechanical pads; broad `startswith("S")` would
+    # mis-classify SCL/SDA/SS/SW as shields, so match against this fixed set.
+    shield_exact = {"SHIELD", "SHELL", "MH", "MP", "S1", "S2", "S3", "S4"}
     for group in signal_groups:
         pname = port_names[group.name]
         name_upper = group.name.upper()
-        if name_upper in ("VCC", "VDD", "V+", "VBUS") or name_upper.startswith("VCC") or name_upper.startswith("VDD") or name_upper.startswith("VBUS"):
+        if name_upper in ("VCC", "VDD", "V+", "VBUS") or name_upper.startswith(("VCC", "VDD", "VBUS")):
             power_ports.append((pname, group))
-        elif name_upper in ("GND", "VSS", "V-", "GROUND") or name_upper.startswith("GND") or name_upper.startswith("VSS"):
+        elif name_upper in ("GND", "VSS", "V-", "GROUND") or name_upper.startswith(("GND", "VSS")):
             ground_ports.append((pname, group))
-        elif name_upper in ("SHIELD", "SHELL", "S1", "S2", "S3", "S4", "MH", "MP") or name_upper.startswith("SHIELD") or name_upper.startswith("S") and len(name_upper) <= 3:
+        elif name_upper in shield_exact or name_upper.startswith("SHIELD"):
             right_ports.append((pname, group))
         else:
             left_ports.append((pname, group))
@@ -905,9 +1000,11 @@ def generate_jitx_code(
     # --- Start building output ---
     out = StringIO()
 
-    # Module docstring
+    # Module docstring — keep triple-quoted style; escape any embedded `"""`.
     desc = description or f"Component converted from KiCad footprint: {footprint_name}"
-    out.write(f'"""\n{desc}\n\nAuto-generated from KiCad footprint: {footprint_name}\n"""\n\n')
+    safe_desc = desc.replace('"""', '\\"\\"\\"')
+    safe_fp_name = footprint_name.replace('"""', '\\"\\"\\"')
+    out.write(f'"""\n{safe_desc}\n\nAuto-generated from KiCad footprint: {safe_fp_name}\n"""\n\n')
 
     # Check what layer features we need
     has_silkscreen = bool(layer_geom and (layer_geom.silkscreen_lines or layer_geom.silkscreen_circles))
@@ -1001,15 +1098,17 @@ def generate_jitx_code(
     out.write("# Component\n")
     out.write("# " + "=" * 70 + "\n\n")
     out.write(f"class {class_name}(jitx.Component):\n")
-    out.write(f'    """{desc}"""\n\n')
+    # py_str() ensures quotes/backslashes/newlines in user-provided metadata don't
+    # break the generated source.
+    out.write(f"    {py_str(desc)}\n\n")
 
     if mpn:
-        out.write(f'    mpn = "{mpn}"\n')
+        out.write(f"    mpn = {py_str(mpn)}\n")
     if manufacturer:
-        out.write(f'    manufacturer = "{manufacturer}"\n')
-    out.write(f'    reference_designator_prefix = "{ref_prefix}"\n')
+        out.write(f"    manufacturer = {py_str(manufacturer)}\n")
+    out.write(f"    reference_designator_prefix = {py_str(ref_prefix)}\n")
     if datasheet:
-        out.write(f'    datasheet = "{datasheet}"\n')
+        out.write(f"    datasheet = {py_str(datasheet)}\n")
     out.write("\n")
 
     # Port definitions
@@ -1032,8 +1131,6 @@ def generate_jitx_code(
     # Generate pad instantiation lines
     # We need to track each pad instance for the PadMapping
     pad_instance_refs: list[tuple[str, str]] = []  # (port_ref, pad_var_name)
-
-    pad_var_counter = 0
     group_pad_vars: dict[str, list[str]] = {}  # group_name -> list of pad var names
 
     for group in signal_groups:
@@ -1078,7 +1175,7 @@ def generate_jitx_code(
     # Using the pattern from the U.FL example
     out.write("        @jitx.container.inline\n")
     out.write("        class _lp(Landpattern):\n")
-    out.write(f'            name = "{footprint_name}"\n')
+    out.write(f"            name = {py_str(footprint_name)}\n")
 
     # Collect all pad vars for the landpattern
     all_pad_entries = []
@@ -1253,6 +1350,20 @@ def main():
     parser.add_argument("--description", default="", help="Component description")
     parser.add_argument("-o", "--output", help="Output file path (default: stdout)")
     parser.add_argument("--dump-pads", action="store_true", help="Dump parsed pad data as JSON and exit")
+    parser.add_argument(
+        "--lcsc",
+        metavar="C-ID",
+        help="Fetch functional pin names from LCSC/EasyEDA for this part. Pads with "
+             "matching numbers are renamed; pads sharing a functional name become array ports. "
+             "Fails fast if the pinout cannot be fetched — pass --allow-missing-pinout to "
+             "fall back to the original pad numbers.",
+    )
+    parser.add_argument(
+        "--allow-missing-pinout",
+        action="store_true",
+        help="When --lcsc is set, continue with original pad numbers if the pinout "
+             "cannot be fetched (default: error out so the user notices).",
+    )
 
     args = parser.parse_args()
 
@@ -1279,6 +1390,32 @@ def main():
 
     if not pads:
         print("Warning: No pads found in footprint.", file=sys.stderr)
+
+    # Optionally fetch functional pin names from LCSC/EasyEDA and rename pads.
+    if args.lcsc:
+        from parts2jitx.lcsc_lookup import get_pinout
+
+        lcsc_id = args.lcsc.upper()
+        if not lcsc_id.startswith("C"):
+            lcsc_id = "C" + lcsc_id
+        pinout = get_pinout(lcsc_id)
+        if not pinout:
+            msg = f"No pinout from LCSC for {lcsc_id}"
+            if args.allow_missing_pinout:
+                print(f"Warning: {msg}; keeping KiCad pad names.", file=sys.stderr)
+            else:
+                print(
+                    f"Error: {msg}. Re-run with --allow-missing-pinout to fall back "
+                    f"to KiCad pad numbers.",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
+        else:
+            renamed = rename_pads_from_pinout(pads, pinout)
+            print(
+                f"Renamed {renamed}/{len(pads)} pads using LCSC pinout for {lcsc_id}.",
+                file=sys.stderr,
+            )
 
     # Dump mode
     if args.dump_pads:
