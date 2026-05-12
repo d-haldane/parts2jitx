@@ -316,6 +316,63 @@ def test_drill_offset_emitted():
     print("  PASS\n")
 
 
+def test_bottom_smd_layers_preserve_mask_and_paste():
+    """Regression: bottom-side SMD pads use B.Mask/B.Paste. Pad feature
+    generation must treat those as present instead of suppressing both
+    soldermask and paste as if the pad had only copper.
+    """
+    print("--- Test: bottom SMD layers preserve mask and paste ---")
+    fp = (
+        '(footprint "BottomSmd"\n'
+        '  (pad "1" smd rect (at 0 0) (size 1 1)\n'
+        '       (layers "B.Cu" "B.Paste" "B.Mask")))'
+    )
+    result = run(["parts2jitx-kicad", "--stdin", "--class-name", "T"], input=fp)
+    assert result.returncode == 0, result.stderr
+    assert "soldermask = Soldermask(rectangle(1, 1))" in result.stdout
+    assert "paste = Paste(rectangle(1, 1))" in result.stdout
+
+    fp_with_margin = (
+        '(footprint "BottomSmdMargin"\n'
+        '  (pad "1" smd rect (at 0 0) (size 1 1)\n'
+        '       (layers "B.Cu" "B.Paste" "B.Mask")\n'
+        '       (solder_mask_margin 0.05)))'
+    )
+    result = run(["parts2jitx-kicad", "--stdin", "--class-name", "T"], input=fp_with_margin)
+    assert result.returncode == 0, result.stderr
+    assert "soldermask = Soldermask(" in result.stdout
+    assert "paste = Paste(" in result.stdout
+
+    import ast
+    ast.parse(result.stdout)
+    print("  PASS\n")
+
+
+def test_ts_1187a_pads_emit_explicit_mask_and_paste():
+    """Regression for TS-1187A-B-A-B/C318884: its EasyEDA footprint has
+    F.Paste/F.Mask on ordinary SMD pads with no solder_mask_margin. Those pads
+    still need explicit JITX Paste/Soldermask features.
+    """
+    print("--- Test: TS-1187A-B-A-B pads emit mask and paste ---")
+    fp = """(module easyeda2kicad:SW-SMD_4P-L5.1-W5.1-P3.70-LS6.5-TL_H1.5 (layer F.Cu)
+        (pad 1 smd rect (at -3.00 -1.85 0.00) (size 1.000 0.750) (layers F.Cu F.Paste F.Mask))
+        (pad 2 smd rect (at 3.00 -1.85 0.00) (size 1.000 0.750) (layers F.Cu F.Paste F.Mask))
+        (pad 3 smd rect (at -3.00 1.85 0.00) (size 1.000 0.750) (layers F.Cu F.Paste F.Mask))
+        (pad 4 smd rect (at 3.00 1.85 0.00) (size 1.000 0.750) (layers F.Cu F.Paste F.Mask))
+    )"""
+    result = run(["parts2jitx-kicad", "--stdin", "--class-name", "TS_1187A_B_A_B"], input=fp)
+    assert result.returncode == 0, result.stderr
+    assert "from jitx.feature import" in result.stdout
+    assert "Paste" in result.stdout
+    assert "Soldermask" in result.stdout
+    assert "soldermask = Soldermask(rectangle(1, 0.75))" in result.stdout
+    assert "paste = Paste(rectangle(1, 0.75))" in result.stdout
+
+    import ast
+    ast.parse(result.stdout)
+    print("  PASS\n")
+
+
 def test_parser_decodes_escapes():
     """Code-review MEDIUM: tokenizer must decode `\\\"` → `\"` and `\\\\` → `\\`
     inside quoted strings, not preserve the raw backslash escape.
@@ -569,6 +626,8 @@ if __name__ == "__main__":
         test_parser_rejects_malformed,
         test_custom_pad_bbox_per_axis_max,
         test_drill_offset_emitted,
+        test_bottom_smd_layers_preserve_mask_and_paste,
+        test_ts_1187a_pads_emit_explicit_mask_and_paste,
     ]
 
     network_tests = [

@@ -714,10 +714,25 @@ def needs_rotation(pad: PadInfo) -> bool:
     return abs(pad.rotation) > 0.01
 
 
-def _has_mask_layer(pad: PadInfo, side: str) -> bool:
-    """Check if a pad has a soldermask layer for the given side ('F' or 'B')."""
-    target = f"{side}.Mask"
-    return any(l in (target, "*.Mask") for l in pad.layers)
+def _has_mask_layer(pad: PadInfo, side: str | None = None) -> bool:
+    """Check if a pad has a soldermask layer.
+
+    When *side* is omitted, either front or back mask counts. Pad subclasses
+    describe the pad feature itself rather than the board side, so bottom SMD
+    pads with B.Mask must not be treated as maskless.
+    """
+    if side is not None:
+        target = f"{side}.Mask"
+        return any(l in (target, "*.Mask") for l in pad.layers)
+    return any(l in ("F.Mask", "B.Mask", "*.Mask") for l in pad.layers)
+
+
+def _has_paste_layer(pad: PadInfo, side: str | None = None) -> bool:
+    """Check if a pad has a solder paste layer."""
+    if side is not None:
+        target = f"{side}.Paste"
+        return any(l in (target, "*.Paste") for l in pad.layers)
+    return any(l in ("F.Paste", "B.Paste", "*.Paste") for l in pad.layers)
 
 
 def _mask_shape_str(pad: PadInfo, margin: float) -> str:
@@ -741,28 +756,28 @@ def _soldermask_attrs(pad: PadInfo) -> str:
     Only SMD/connect pads use custom Pad subclasses in JITX — through-hole and
     NPTH pads use THPad()/NPTHPad() constructors, which handle mask internally.
 
-    Returns empty string when the default JITX behaviour (auto-expand by
-    registration amount) is correct.
+    KiCad pad layer membership is explicit. Mirror that in generated JITX so
+    pads with F.Paste/F.Mask or B.Paste/B.Mask do not become copper-only pads.
     """
     if pad.pad_type not in ("smd", "connect"):
         return ""
 
-    has_front = _has_mask_layer(pad, "F")
-    has_paste = any(l in ("F.Paste", "*.Paste") for l in pad.layers)
-    margin = pad.solder_mask_margin
+    has_mask = _has_mask_layer(pad)
+    has_paste = _has_paste_layer(pad)
+    margin = pad.solder_mask_margin or 0.0
     lines = ""
 
     # Soldermask
-    if pad.layers and not has_front:
+    if pad.layers and not has_mask:
         lines += "    soldermask = None\n"
-    elif margin is not None:
+    elif has_mask:
         mask_shape = _mask_shape_str(pad, margin)
         lines += f"    soldermask = Soldermask({mask_shape})\n"
 
     # Paste (mirrors soldermask shape when present, suppressed when no paste layer)
     if pad.layers and not has_paste:
         lines += "    paste = None\n"
-    elif margin is not None:
+    elif has_paste:
         paste_shape = _mask_shape_str(pad, margin)
         lines += f"    paste = Paste({paste_shape})\n"
 
@@ -936,10 +951,9 @@ def generate_jitx_code(
                 round(pad.drill.width, 4) if pad.drill.width else None,
                 pad.drill.oval,
             )
-        has_paste = any(l in ("F.Paste", "*.Paste") for l in pad.layers)
         mask_key = (
-            _has_mask_layer(pad, "F"),
-            has_paste,
+            _has_mask_layer(pad),
+            _has_paste_layer(pad),
             round(pad.solder_mask_margin, 4) if pad.solder_mask_margin is not None else None,
         )
         key = (pad.pad_type, eshape, w, h, drill_key, mask_key)
