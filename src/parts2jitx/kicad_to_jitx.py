@@ -561,10 +561,14 @@ def extract_layer_geometry(sexpr: list) -> LayerGeometry:
     return geom
 
 
-def courtyard_rect_from_lines(lines: list[LineSegment]) -> tuple[float, float] | None:
+def courtyard_rect_from_lines(
+    lines: list[LineSegment],
+) -> tuple[float, float, float, float] | None:
     """Compute bounding rectangle from courtyard line segments.
 
-    Returns (width, height) or None if no lines.
+    Returns (width, height, center_x, center_y) or None if no lines. The center
+    is in KiCad coordinates (Y+ down); callers must negate Y to match the JITX
+    convention, as is done for pads/silkscreen/soldermask.
     """
     if not lines:
         return None
@@ -572,7 +576,9 @@ def courtyard_rect_from_lines(lines: list[LineSegment]) -> tuple[float, float] |
     max_x = max(max(l.x1, l.x2) for l in lines)
     min_y = min(min(l.y1, l.y2) for l in lines)
     max_y = max(max(l.y1, l.y2) for l in lines)
-    return (max_x - min_x, max_y - min_y)
+    cx = (min_x + max_x) / 2
+    cy = (min_y + max_y) / 2
+    return (max_x - min_x, max_y - min_y, cx, cy)
 
 
 # ---------------------------------------------------------------------------
@@ -1255,8 +1261,11 @@ def generate_jitx_code(
         # Courtyard
         court_rect = courtyard_rect_from_lines(layer_geom.courtyard_lines)
         if court_rect:
-            w, h = court_rect
-            out.write(f"            courtyard = Courtyard(rectangle({fmt_float(w)}, {fmt_float(h)}))\n")
+            w, h, cx, cy = court_rect
+            if abs(cx) < 1e-6 and abs(cy) < 1e-6:
+                out.write(f"            courtyard = Courtyard(rectangle({fmt_float(w)}, {fmt_float(h)}))\n")
+            else:
+                out.write(f"            courtyard = Courtyard(rectangle({fmt_float(w)}, {fmt_float(h)}).at({fmt_float(cx)}, {fmt_float(-cy)}))\n")
 
         # Soldermask geometry (custom openings drawn on F.Mask / B.Mask)
         if layer_geom.soldermask_lines or layer_geom.soldermask_circles:
